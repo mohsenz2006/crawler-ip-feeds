@@ -1,0 +1,64 @@
+name: Test Perplexity Feed
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Download official PerplexityBot feed
+        run: |
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --max-redirs 3 \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --max-filesize 2097152 \
+            --output perplexitybot.json \
+            --write-out 'HTTP Status: %{http_code}\nFinal URL: %{url_effective}\nTotal Time: %{time_total}s\n' \
+            https://www.perplexity.ai/perplexitybot.json
+
+      - name: Validate downloaded feed
+        run: |
+          python3 - <<'PY'
+          import json
+          import ipaddress
+
+          with open("perplexitybot.json", encoding="utf-8") as file:
+              data = json.load(file)
+
+          prefixes = data["prefixes"]
+
+          if not isinstance(prefixes, list) or not prefixes:
+              raise ValueError("Invalid or empty prefixes")
+
+          ipv4 = 0
+          ipv6 = 0
+
+          for item in prefixes:
+              if set(item) == {"ipv4Prefix"}:
+                  ipaddress.IPv4Network(item["ipv4Prefix"], strict=True)
+                  ipv4 += 1
+              elif set(item) == {"ipv6Prefix"}:
+                  ipaddress.IPv6Network(item["ipv6Prefix"], strict=True)
+                  ipv6 += 1
+              else:
+                  raise ValueError("Invalid prefix entry")
+
+          print("Creation Time:", data.get("creationTime"))
+          print("IPv4 Prefixes:", ipv4)
+          print("IPv6 Prefixes:", ipv6)
+          print("Total Prefixes:", len(prefixes))
+          print("RESULT: PASS")
+          PY
