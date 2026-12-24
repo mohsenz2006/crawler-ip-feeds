@@ -1,0 +1,309 @@
+name: Publish Signed Perplexity Feed
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-perplexity-feed
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download official Perplexity feed
+        run: |
+          set -euo pipefail
+
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --max-redirs 3 \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --max-filesize 2097152 \
+            --header 'Accept: application/json' \
+            --output "$RUNNER_TEMP/perplexity-source.json" \
+            'https://www.perplexity.ai/perplexitybot.json'
+
+          test -s "$RUNNER_TEMP/perplexity-source.json"
+
+      - name: Validate and normalize official feed
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import datetime
+          import ipaddress
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          source = temp / "perplexity-source.json"
+
+          if source.stat().st_size > 2097152:
+              raise RuntimeError("Source exceeds size limit")
+
+          def reject_duplicate_keys(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key")
+                  result[key] = value
+              return result
+
+          data = json.loads(
+              source.read_text(encoding="utf-8"),
+              object_pairs_hook=reject_duplicate_keys
+          )
+
+          if not isinstance(data, dict):
+              raise RuntimeError("Invalid source document")
+
+          entries = data.get("prefixes")
+
+          if not isinstance(entries, list) or not entries:
+              raise RuntimeError("Missing or empty prefixes")
+
+          if len(entries) > 10000:
+              raise RuntimeError("Too many prefixes")
+
+          networks = set()
+
+          for entry in entries:
+              if not isinstance(entry, dict):
+                  raise RuntimeError("Invalid prefix entry")
+
+              keys = [
+                  key for key in ("ipv4Prefix", "ipv6Prefix")
+                  if key in entry
+              ]
+
+              if len(keys) != 1:
+                  raise RuntimeError("Invalid prefix structure")
+
+              key = keys[0]
+              value = entry[key]
+
+              if not isinstance(value, str) or "/" not in value:
+                  raise RuntimeError("Invalid CIDR value")
+
+              network = ipaddress.ip_network(value, strict=True)
+
+              expected_version = 4 if key == "ipv4Prefix" else 6
+
+              if network.version != expected_version:
+                  raise RuntimeError("IP version mismatch")
+
+              if network.prefixlen == 0:
+                  raise RuntimeError("Default route is forbidden")
+
+              if not network.is_global:
+                  raise RuntimeError("Non-global network is forbidden")
+
+              networks.add(network)
+
+          if not networks:
+              raise RuntimeError("No valid prefixes")
+
+          ordered = sorted(
+              networks,
+              key=lambda n: (
+                  n.version,
+                  int(n.network_address),
+                  n.prefixlen
+              )
+          )
+
+          fetched_at = datetime.datetime.now(
+              datetime.timezone.utc
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          payload = {
+              "version": 1,
+              "crawler": "PerplexityBot",
+              "source": "https://www.perplexity.ai/perplexitybot.json",
+              "fetched_at": fetched_at,
+              "prefixes": [str(network) for network in ordered]
+          }
+
+          encoded = json.dumps(
+              payload,
+              ensure_ascii=True,
+              separators=(",", ":"),
+              allow_nan=False
+          ).encode("utf-8")
+
+          (temp / "perplexity-payload.json").write_bytes(encoded)
+
+          print("IPv4 prefixes:", sum(n.version == 4 for n in ordered))
+          print("IPv6 prefixes:", sum(n.version == 6 for n in ordered))
+          print("Total unique prefixes:", len(ordered))
+          print("Fetched at:", fetched_at)
+          print("Source validation: PASS")
+          PY
+
+      - name: Sign and verify feed
+        env:
+          FEED_SIGNING_RSA_PRIVATE_KEY: ${{ secrets.FEED_SIGNING_RSA_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          php <<'PHP'
+          <?php
+
+          if (!extension_loaded('openssl')) {
+              throw new RuntimeException('OpenSSL is unavailable.');
+          }
+
+          $pem = getenv('FEED_SIGNING_RSA_PRIVATE_KEY');
+
+          if ($pem === false || trim($pem) === '') {
+              throw new RuntimeException('Signing secret is missing.');
+          }
+
+          $privateKey = openssl_pkey_get_private($pem);
+
+          if ($privateKey === false) {
+              throw new RuntimeException('Invalid private key.');
+          }
+
+          $details = openssl_pkey_get_details($privateKey);
+
+          if (
+              $details === false ||
+              $details['type'] !== OPENSSL_KEYTYPE_RSA ||
+              $details['bits'] !== 3072
+          ) {
+              throw new RuntimeException('Unexpected RSA key type or size.');
+          }
+
+          $publicKey = $details['key'];
+
+          $normalizedPublicKey = str_replace(
+              ["\r\n", "\r"],
+              "\n",
+              trim($publicKey)
+          );
+
+          $expectedFingerprint =
+              'facf151798de122c38299c7c51c0893a9409ea45612ae8ac848876ba29ed35b9';
+
+          if (!hash_equals(
+              $expectedFingerprint,
+              hash('sha256', $normalizedPublicKey)
+          )) {
+              throw new RuntimeException('Signing key fingerprint mismatch.');
+          }
+
+          $temp = getenv('RUNNER_TEMP');
+
+          $payload = file_get_contents(
+              $temp . '/perplexity-payload.json'
+          );
+
+          if ($payload === false || $payload === '') {
+              throw new RuntimeException('Payload is missing.');
+          }
+
+          if (!openssl_sign(
+              $payload,
+              $signature,
+              $privateKey,
+              OPENSSL_ALGO_SHA256
+          )) {
+              throw new RuntimeException('Signing failed.');
+          }
+
+          if (strlen($signature) !== 384) {
+              throw new RuntimeException('Invalid signature size.');
+          }
+
+          if (openssl_verify(
+              $payload,
+              $signature,
+              $publicKey,
+              OPENSSL_ALGO_SHA256
+          ) !== 1) {
+              throw new RuntimeException('Signature verification failed.');
+          }
+
+          if (openssl_verify(
+              $payload . ' ',
+              $signature,
+              $publicKey,
+              OPENSSL_ALGO_SHA256
+          ) !== 0) {
+              throw new RuntimeException('Tampered payload test failed.');
+          }
+
+          $envelope = [
+              'version' => 1,
+              'algorithm' => 'RS256',
+              'payload' => base64_encode($payload),
+              'signature' => base64_encode($signature),
+          ];
+
+          $json = json_encode(
+              $envelope,
+              JSON_PRETTY_PRINT |
+              JSON_UNESCAPED_SLASHES |
+              JSON_THROW_ON_ERROR
+          ) . "\n";
+
+          $output = $temp . '/perplexitybot-signed.json';
+
+          if (file_put_contents($output, $json) !== strlen($json)) {
+              throw new RuntimeException('Cannot write signed feed.');
+          }
+
+          echo "Public key fingerprint: PASS\n";
+          echo "RSA signature verification: PASS\n";
+          echo "Tampered payload rejected: PASS\n";
+          echo "Signed feed size: " . strlen($json) . " bytes\n";
+          echo "Signing result: PASS\n";
+          PHP
+
+      - name: Publish signed feed
+        run: |
+          set -euo pipefail
+
+          mkdir -p feeds
+
+          cp "$RUNNER_TEMP/perplexitybot-signed.json" \
+             feeds/perplexitybot.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- feeds/perplexitybot.json
+
+          if git diff --cached --quiet; then
+            echo "No feed changes to publish."
+            exit 0
+          fi
+
+          git commit -m "Update signed PerplexityBot IP feed"
+          git push origin HEAD:main
+
+          echo "Publication result: PASS"
