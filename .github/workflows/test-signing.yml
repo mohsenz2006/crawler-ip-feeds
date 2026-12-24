@@ -1,0 +1,77 @@
+name: Test Ed25519 Signing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-signing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Check PHP and Sodium
+        run: |
+          php -v
+          php -r 'if (!extension_loaded("sodium")) { exit(1); } echo "Sodium: ENABLED", PHP_EOL;'
+
+      - name: Test Ed25519 signature
+        env:
+          FEED_SIGNING_PRIVATE_KEY: ${{ secrets.FEED_SIGNING_PRIVATE_KEY }}
+        run: |
+          php <<'PHP'
+          <?php
+
+          $encodedKey = getenv('FEED_SIGNING_PRIVATE_KEY');
+
+          if ($encodedKey === false || trim($encodedKey) === '') {
+              throw new RuntimeException('Signing secret is missing.');
+          }
+
+          $privateKey = base64_decode(trim($encodedKey), true);
+
+          if (
+              $privateKey === false ||
+              strlen($privateKey) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES
+          ) {
+              throw new RuntimeException('Invalid signing key.');
+          }
+
+          $publicKey = sodium_crypto_sign_publickey_from_secretkey(
+              $privateKey
+          );
+
+          $message = 'crawler-ip-feeds-signing-test-v1';
+
+          $signature = sodium_crypto_sign_detached(
+              $message,
+              $privateKey
+          );
+
+          $valid = sodium_crypto_sign_verify_detached(
+              $signature,
+              $message,
+              $publicKey
+          );
+
+          $tamperedValid = sodium_crypto_sign_verify_detached(
+              $signature,
+              $message . '-tampered',
+              $publicKey
+          );
+
+          sodium_memzero($privateKey);
+          sodium_memzero($encodedKey);
+
+          if (!$valid || $tamperedValid) {
+              throw new RuntimeException('Signature test failed.');
+          }
+
+          echo 'Public Key: ', base64_encode($publicKey), PHP_EOL;
+          echo 'Signature Size: ', strlen($signature), ' bytes', PHP_EOL;
+          echo 'Valid Signature: PASS', PHP_EOL;
+          echo 'Tampered Message Rejected: PASS', PHP_EOL;
+          echo 'RESULT: PASS', PHP_EOL;
+          PHP
