@@ -1,0 +1,97 @@
+name: Test RSA-3072 Signing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-rsa-signing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Check PHP and OpenSSL
+        run: |
+          php -v
+          php -r 'if (!extension_loaded("openssl")) { exit(1); } echo "OpenSSL: ENABLED", PHP_EOL;'
+
+      - name: Test RSA-3072 signature
+        env:
+          FEED_SIGNING_RSA_PRIVATE_KEY: ${{ secrets.FEED_SIGNING_RSA_PRIVATE_KEY }}
+        run: |
+          php <<'PHP'
+          <?php
+
+          $pem = getenv('FEED_SIGNING_RSA_PRIVATE_KEY');
+
+          if ($pem === false || trim($pem) === '') {
+              throw new RuntimeException('Signing secret is missing.');
+          }
+
+          $privateKey = openssl_pkey_get_private($pem);
+
+          if ($privateKey === false) {
+              throw new RuntimeException('Invalid RSA private key.');
+          }
+
+          $details = openssl_pkey_get_details($privateKey);
+
+          if (
+              $details === false ||
+              $details['type'] !== OPENSSL_KEYTYPE_RSA ||
+              $details['bits'] !== 3072
+          ) {
+              throw new RuntimeException('Invalid RSA key details.');
+          }
+
+          $publicKey = $details['key'];
+          $message = 'crawler-ip-feeds-rsa-test-v1';
+
+          if (!openssl_sign(
+              $message,
+              $signature,
+              $privateKey,
+              OPENSSL_ALGO_SHA256
+          )) {
+              throw new RuntimeException('Signing failed.');
+          }
+
+          if (strlen($signature) !== 384) {
+              throw new RuntimeException('Unexpected signature size.');
+          }
+
+          if (openssl_verify(
+              $message,
+              $signature,
+              $publicKey,
+              OPENSSL_ALGO_SHA256
+          ) !== 1) {
+              throw new RuntimeException('Signature verification failed.');
+          }
+
+          if (openssl_verify(
+              $message . '-tampered',
+              $signature,
+              $publicKey,
+              OPENSSL_ALGO_SHA256
+          ) !== 0) {
+              throw new RuntimeException('Tampered message test failed.');
+          }
+
+          $normalizedPublicKey = str_replace(
+              ["\r\n", "\r"],
+              "\n",
+              trim($publicKey)
+          );
+
+          echo 'RSA Key Size: ', $details['bits'], ' bits', PHP_EOL;
+          echo 'Signature Algorithm: SHA-256', PHP_EOL;
+          echo 'Signature Size: ', strlen($signature), ' bytes', PHP_EOL;
+          echo 'Public Key SHA256: ', hash('sha256', $normalizedPublicKey), PHP_EOL;
+          echo 'Valid Signature: PASS', PHP_EOL;
+          echo 'Tampered Message Rejected: PASS', PHP_EOL;
+          echo 'Test Signature Base64: ', base64_encode($signature), PHP_EOL;
+          echo 'RESULT: PASS', PHP_EOL;
+          PHP
